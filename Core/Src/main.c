@@ -77,6 +77,9 @@ static char     s_cmd[24];
 static uint8_t  s_cmd_len = 0U;
 static uint32_t s_csv_last = 0U;
 static volatile uint8_t s_run = 1U;          /* 1=序列运行 0=暂停 */
+
+static char     s_cmd_pending[24];           /* 中断里存下的一行命令 */
+static volatile uint8_t g_cmd_ready = 0U;    /* 1=有命令待主循环处理 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -291,6 +294,13 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    /* ---------- 0. 处理串口命令（不在中断里执行，避免卡住其它中断） ---------- */
+    if (g_cmd_ready != 0U)
+    {
+      Cmd_Handle(s_cmd_pending);
+      g_cmd_ready = 0U;
+    }
+
     /* ---------- 1. 角度序列：每 1 秒前进一个点，到 180° 后回到 0° 重来 ---------- */
     if ((s_run != 0U) && ((HAL_GetTick() - s_last) >= 1000U))
     {
@@ -398,10 +408,11 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 
     if ((c == '\r') || (c == '\n'))
     {
-      if (s_cmd_len > 0U)
+      if ((s_cmd_len > 0U) && (g_cmd_ready == 0U))
       {
         s_cmd[s_cmd_len] = '\0';
-        Cmd_Handle(s_cmd);
+        for (uint8_t i = 0U; i <= s_cmd_len; i++) { s_cmd_pending[i] = s_cmd[i]; }
+        g_cmd_ready = 1U;                      /* 交给主循环处理 */
         s_cmd_len = 0U;
       }
     }
