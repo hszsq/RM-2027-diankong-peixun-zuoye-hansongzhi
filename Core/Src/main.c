@@ -23,7 +23,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "oled.h"
 /* USER CODE END Includes */
 
@@ -67,6 +70,13 @@ static void TIM2_PWM_Init(void);
 static void Servo_SetAngle(uint8_t angle);
 static void UI_Refresh(void);
 static void UART_PrintStatus(void);
+
+/* ================= 串口上报 & 文本指令 ================= */
+static uint8_t  s_rx_byte = 0U;
+static char     s_cmd[24];
+static uint8_t  s_cmd_len = 0U;
+static uint32_t s_csv_last = 0U;
+static volatile uint8_t s_run = 1U;          /* 1=序列运行 0=暂停 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -158,6 +168,74 @@ static void UART_PrintStatus(void)
                    (unsigned)s_angle, (unsigned)pulse, (unsigned)pulse);
   if (n > 0) { (void)HAL_UART_Transmit(&huart1, (uint8_t *)s_tx, (uint16_t)n, 100U); }
 }
+
+/* ---------- 给上位机（LinkScope）画图用：纯数字 CSV ---------- */
+static void UART_SendCSV(void)
+{
+  char buf[32];
+  uint32_t pulse = 500U + (uint32_t)s_angle * 2000U / 180U;
+  int n = snprintf(buf, sizeof(buf), "%u,%u\r\n", (unsigned)s_angle, (unsigned)pulse);
+  if (n > 0) { (void)HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, 50U); }
+}
+
+/* ---------- 文本指令处理 ----------
+ *   A90     转到 90 度
+ *   +15     加 15 度
+ *   -15     减 15 度
+ *   S       开始序列
+ *   P       暂停序列
+ *   C       立即回报一次状态
+ */
+static void Cmd_Handle(const char *cmd)
+{
+  if (cmd == NULL || cmd[0] == '\0') { return; }
+
+  if ((cmd[0] == 'A') || (cmd[0] == 'a'))
+  {
+    int ang = atoi(&cmd[1]);
+    if (ang < 0)   { ang = 0; }
+    if (ang > 180) { ang = 180; }
+    Servo_SetAngle((uint8_t)ang);
+    UI_Refresh(); UART_PrintStatus();
+  }
+  else if (cmd[0] == '+')
+  {
+    int d = atoi(&cmd[1]);
+    if (d <= 0) { d = 15; }
+    int ang = (int)s_angle + d;
+    if (ang > 180) { ang = 180; }
+    Servo_SetAngle((uint8_t)ang);
+    UI_Refresh(); UART_PrintStatus();
+  }
+  else if (cmd[0] == '-')
+  {
+    int d = atoi(&cmd[1]);
+    if (d <= 0) { d = 15; }
+    int ang = (int)s_angle - d;
+    if (ang < 0) { ang = 0; }
+    Servo_SetAngle((uint8_t)ang);
+    UI_Refresh(); UART_PrintStatus();
+  }
+  else if ((cmd[0] == 'S') || (cmd[0] == 's'))
+  {
+    s_run = 1U;
+    s_last = HAL_GetTick();
+    (void)HAL_UART_Transmit(&huart1, (uint8_t *)"OK,S\r\n", 6U, 50U);
+  }
+  else if ((cmd[0] == 'P') || (cmd[0] == 'p'))
+  {
+    s_run = 0U;
+    (void)HAL_UART_Transmit(&huart1, (uint8_t *)"OK,P\r\n", 6U, 50U);
+  }
+  else if ((cmd[0] == 'C') || (cmd[0] == 'c'))
+  {
+    UART_PrintStatus();
+  }
+  else
+  {
+    (void)HAL_UART_Transmit(&huart1, (uint8_t *)"ERR\r\n", 5U, 50U);
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -202,6 +280,8 @@ int main(void)
 
   UI_Refresh();
   UART_PrintStatus();
+
+  (void)HAL_UART_Receive_IT(&huart1, &s_rx_byte, 1U);   /* 启动串口接收 */
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -212,7 +292,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     /* ---------- 1. 角度序列：每 1 秒前进一个点，到 180° 后回到 0° 重来 ---------- */
-    if ((HAL_GetTick() - s_last) >= 1000U)
+    if ((s_run != 0U) && ((HAL_GetTick() - s_last) >= 1000U))
     {
       s_last = HAL_GetTick();
 
@@ -240,7 +320,14 @@ int main(void)
       UI_Refresh(); UART_PrintStatus();
     }
   }
-  /* USER CODE END 3 */
+
+    /* ---------- 3. 每 100ms 给上位机发一行 CSV（角度,脉宽） ---------- */
+    if ((HAL_GetTick() - s_csv_last) >= 100U)
+    {
+      s_csv_last = HAL_GetTick();
+      UART_SendCSV();
+    }
+/* USER CODE END 3 */
 }
 
 /**
@@ -297,6 +384,38 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
   else if (GPIO_Pin == KEY_PAUSE_Pin)          /* PA12：-15° */
   {
     if ((now - s_t_minus) >= 20U) { s_t_minus = now; g_evt_minus = 1U; }
+  }
+}
+
+/**
+  * @brief  串口接收完成回调：逐字节攒成一行，收到换行就解析
+  */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    char c = (char)s_rx_byte;
+
+    if ((c == '\r') || (c == '\n'))
+    {
+      if (s_cmd_len > 0U)
+      {
+        s_cmd[s_cmd_len] = '\0';
+        Cmd_Handle(s_cmd);
+        s_cmd_len = 0U;
+      }
+    }
+    else if (s_cmd_len < (sizeof(s_cmd) - 1U))
+    {
+      s_cmd[s_cmd_len] = c;
+      s_cmd_len++;
+    }
+    else
+    {
+      s_cmd_len = 0U;          /* 太长就丢弃，防止溢出 */
+    }
+
+    (void)HAL_UART_Receive_IT(&huart1, &s_rx_byte, 1U);   /* 必须再开一次 */
   }
 }
 /* USER CODE END 4 */
